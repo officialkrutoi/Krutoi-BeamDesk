@@ -1,12 +1,13 @@
-"""Download the latest stable asset from the private development repository."""
+"""Download a verified Windows artifact from a successful main push."""
+import zipfile
 import hashlib, json, os, re, shutil, subprocess, tempfile
 from pathlib import Path
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
 from version import VERSION
 
-API = 'https://api.github.com/repos/officialkrutoi/Krutoi-BeamDesk-dev/releases'
-ACCESS = 'Для рабочих сборок нужен доступ к Krutoi-BeamDesk-dev и вход в GitHub через Git Credential Manager.'
+API = 'https://api.github.com/repos/officialkrutoi/Krutoi-BeamDesk/actions'
+ACCESS = 'Для рабочих сборок нужен вход в GitHub через Git Credential Manager.'
 
 class PrivateRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -27,16 +28,26 @@ def credential():
     raise ValueError(ACCESS)
 
 def asset(data):
-    tag=data['tag_name']
-    if not re.fullmatch(r'v\d+\.\d+\.[1-9]\d*',tag) or data['draft'] or data['prerelease']:
-        raise ValueError('Неверная версия сборки')
-    if tuple(map(int,tag[1:].split('.'))) <= tuple(map(int,VERSION.split('.'))):
-        return None
-    name='Krutoi BeamDesk '+tag[1:]+'.exe'
-    for a in data['assets']:
-        if a['name'] in (name,name.replace(' ','.')) and re.fullmatch('sha256:[0-9a-f]{64}',a.get('digest') or '') and 0<a['size']<=200_000_000:
-            return dict(a,name=name)
-    raise ValueError('В сборке нет EXE с контрольной суммой')
+    match=re.fullmatch(r'BeamDesk-(\d+\.\d+\.[1-9]\d*)',data['name'])
+    if not match or data['expired']:return None
+    version=match[1]
+    if tuple(map(int,version.split('.'))) <= tuple(map(int,VERSION.split('.'))):return None
+    if not re.fullmatch('sha256:[0-9a-f]{64}',data.get('digest') or '') or not 0<data['size_in_bytes']<=200_000_000:
+        raise ValueError('Не удалось проверить сборку')
+    return dict(name='update.zip',size=data['size_in_bytes'],digest=data['digest'],version=version,id=int(data['id']))
+
+def unpack(stream,a,folder):
+    folder.mkdir(parents=True,exist_ok=True)
+    target=folder/('Krutoi BeamDesk '+a['version']+'.exe')
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        path=Path(temp)/target.name
+        with zipfile.ZipFile(store(stream,a,Path(temp))) as z:
+            if z.namelist()!=['BeamDesk.exe'] or not 0<z.infolist()[0].file_size<=200_000_000:
+                raise ValueError('Неверный архив обновления')
+            with z.open('BeamDesk.exe') as src,path.open('wb') as out:
+                shutil.copyfileobj(src,out)
+        path.replace(target)
+    return target
 
 def store(stream,a,folder):
     folder.mkdir(parents=True,exist_ok=True)
@@ -63,17 +74,18 @@ def download():
         req.add_unredirected_header('Authorization','Bearer '+token)
         return build_opener(PrivateRedirect).open(req,timeout=15)
     try:
-        try:
-            with fetch('/latest','application/vnd.github+json') as r:
-                a=asset(json.load(r))
-        except HTTPError as e:
-            if e.code!=404:raise
-            with fetch('?per_page=1','application/vnd.github+json') as r:
-                if not json.load(r):return None
-            raise ValueError('Пока нет готовых рабочих сборок')
-        if not a:return None
-        with fetch('/assets/'+str(int(a['id'])),'application/octet-stream') as r:
-            return store(r,a,Path(os.environ['LOCALAPPDATA'])/'BeamDesk'/'Updates')
+        accept='application/vnd.github+json'
+        with fetch('/workflows/windows.yml/runs?branch=main&event=push&status=success&per_page=1',accept) as r:
+            runs=json.load(r)['workflow_runs']
+        if not runs:return None
+        with fetch('/runs/'+str(int(runs[0]['id']))+'/artifacts',accept) as r:
+            artifacts=json.load(r)['artifacts']
+        for item in artifacts:
+            a=asset(item)
+            if a:
+                with fetch('/artifacts/'+str(a['id'])+'/zip',accept) as r:
+                    return unpack(r,a,Path(os.environ['LOCALAPPDATA'])/'BeamDesk'/'Updates')
+        return None
     except HTTPError as e:
         if e.code in (401,403,404):raise ValueError(ACCESS) from None
         raise

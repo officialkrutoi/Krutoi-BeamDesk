@@ -1,0 +1,35 @@
+name: BeamDesk Windows
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: version
+        shell: pwsh
+        run: |
+          $v = python -c "from version import VERSION; print(VERSION)"
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { exit 0 }
+          "number=$v" >> $env:GITHUB_OUTPUT
+      - if: steps.version.outputs.number
+        shell: pwsh
+        run: |
+          python -m pip install Pillow "pyinstaller>=6.10,<7"
+          ./build.ps1
+          $title = python -c "from version import TITLE; print(TITLE)"
+          Copy-Item "../../outputs/$title/$title.exe" ./BeamDesk.exe
+      - if: steps.version.outputs.number
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamDesk-${{ steps.version.outputs.number }}
+          path: BeamDesk.exe
+          if-no-files-found: error
+          retention-days: 90
