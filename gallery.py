@@ -108,6 +108,7 @@ def library(game,folder,user,log,extra=(),client=None):
                         keys+=sorted([v for v in names if v.startswith(base) and 'preview' in v and v.endswith(('.jpg','.png','.webp'))],key=lambda v:'spawn' in v)
                         keys+=[v for v in names if v.startswith(base+'quickrace/') and v.endswith('.jpg')]
                         item=Item(tr(info.get('title'),id.replace('_',' ').title()),'/'+n,group,picture(*keys),need)
+                        item.source=f
                         maps.append(item)
                         if mod:mod.is_map=True
                     else:
@@ -116,6 +117,7 @@ def library(game,folder,user,log,extra=(),client=None):
                         keys=[base+x+ext for x in ('default',pc,id) for ext in ('.jpg','.png','.webp')]
                         keys+=[v for v in names if v.startswith(base) and v.endswith('.jpg') and v.count('/')==2]
                         item=Item(title,id,group,picture(*keys),need,note=str(info.get('Type','')))
+                        item.source=f
                         vehicles[id.lower()]=item
                     if mod and not mod.pic:mod.pic=item.pic
                 for k,n in names.items():
@@ -123,7 +125,7 @@ def library(game,folder,user,log,extra=(),client=None):
                     _,id,file=n.split('/')
                     stem=n[:-3]
                     d=meta(z,names.get(k.rsplit('/',1)[0]+'/info_'+file[:-3].lower()+'.json'))
-                    configs.append((id,Item(tr(d.get('Configuration'),file[:-3]),'/'+n,group,picture(stem+'.jpg',stem+'.png',stem+'.webp'),need)))
+                    configs.append((id,Item(tr(d.get('Configuration'),file[:-3]),'/'+n,group,picture(stem+'.jpg',stem+'.png',stem+'.webp'),need,source=f)))
         except Exception as e:
             log(f'{f.name}  ·  {e}')
             if mod:mod.enabled=False

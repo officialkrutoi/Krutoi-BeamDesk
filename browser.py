@@ -1,4 +1,5 @@
 from gallery import *
+import explorer
 from history import History
 import tkinter as tk
 from tkinter import messagebox as mb,filedialog as fd
@@ -50,6 +51,8 @@ class Browser(tk.Toplevel):
             btn(line,'Сохранить как…',self.save_pack,True)
             btn(line,'Обновить',lambda:self.save_pack(True))
             btn(line,'Удалить',self.delete_pack)
+            btn(foot,'Показать в проводнике',lambda:explorer.reveal(
+                i.source for i in self.data['repo'] if i.key in self.wanted))
             self.refresh_packs()
             btn(foot,'+ ZIP с диска',self.external)
             btn(foot,'Готово',self.submit,True)
@@ -116,6 +119,33 @@ class Browser(tk.Toplevel):
         else:self.finish()
     def autosave(self):
         self.store.draft(self.data,self.wanted,self.data['level'])
+    def context(self,event,item):
+        path=item.personal or item.source
+        if not path or not path.is_file():
+            mb.showinfo('Проводник','Файл не найден.',parent=self)
+            return
+        menu=tk.Menu(self,tearoff=False)
+        menu.add_command(label='Показать в проводнике',command=lambda:explorer.reveal([path]))
+        protected=(item.group=='Игра' or path.resolve().is_relative_to((self.data['g']/'content').resolve())
+                   or path.name.lower() in ('beammp.zip',CAR.lower()))
+        if not protected:
+            menu.add_command(label='Переместить в корзину…',command=lambda:self.trash(path))
+        try:menu.tk_popup(event.x_root,event.y_root)
+        finally:menu.destroy()
+
+    def trash(self,path):
+        if path.parent.resolve()==self.data['folder'].resolve() and running('BeamMP-Server.exe'):
+            mb.showwarning('Сервер запущен','Сначала остановите сервер.',parent=self)
+            return
+        note='\n\nВ корзину попадёт весь архив со всем его содержимым.' if path.suffix.lower()=='.zip' else ''
+        if not mb.askyesno('Переместить в корзину?',str(path.absolute())+note,parent=self,default='no'):return
+        if not explorer.recycle(path):return
+        for mod in self.data['repo']:
+            if mod.source==path:self.wanted.discard(mod.key)
+        if self.kind!='cars':self.autosave()
+        self.finish()
+        self.master.after_idle(self.rescan)
+
     def select(self,item):
         if item and not item.enabled and not (self.mode=='repo' and item.key in self.wanted):
             mb.showwarning('Недоступно','Не найден архив модели или ZIP повреждён.',parent=self)
@@ -287,6 +317,7 @@ class Browser(tk.Toplevel):
                     if badge:
                         c.create_rectangle(x+width-16-9*len(badge),t+1,x+width-1,t+25,fill=dark,outline='',tags=tag)
                         c.create_text(x+width-8,t+12,text=badge,fill=white,anchor='e',tags=tag)
+                c.tag_bind(tag,'<Button-3>',lambda e,i=i:self.context(e,i))
                 c.tag_bind(tag,'<Button-1>',lambda e,i=i:self.select(i))
                 c.tag_bind(tag,'<Enter>',lambda e,k=edge:(c.config(cursor='hand2'),c.itemconfig(k,outline=orange)))
                 c.tag_bind(tag,'<Leave>',lambda e,k=edge,s=selected:(c.config(cursor=''),c.itemconfig(k,outline=orange if s else '#263441')))

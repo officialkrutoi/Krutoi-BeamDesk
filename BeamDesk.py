@@ -191,7 +191,13 @@ label(r,'Модпак',white,11).pack(side='left')
 pack_box=ttk.Combobox(r,state='readonly',width=28)
 pack_box.pack(side='left',fill='x',expand=True,padx=10)
 button(r,'Добавить ZIP…',lambda:import_pack(True))
-label(r,'или перетащите ZIP в окно').pack(side='left')
+def reveal_client():
+    from explorer import reveal
+    files=packs.items.get(selected_pack())
+    if not files:raise ValueError('Выберите модпак с файлами.')
+    folder=cache(path(launcher))
+    reveal(folder/net.cached_name(n,h) for n,h in net.check_manifest(files).items())
+button(r,'Показать в проводнике',reveal_client)
 r=row(guest)
 addr=ttk.Combobox(r,textvariable=address,width=31)
 addr.pack(side='left',fill='x',expand=True,padx=(0,8))
@@ -383,6 +389,7 @@ def browse(mode):
         return True
     if mode=='repo':d['repo']=[i for i in d['repo'] if i.group!='С диска' or i.key in d['wanted']]
     view=Browser(root,d,mode,d['wanted'],pick,accept)
+    view.rescan=scan
     windows.attach(view,lambda files:handle_drop(files,view))
     return view
 def commit(start=False):
