@@ -1,0 +1,10 @@
+build/
+buildtools/
+__pycache__/
+*.spec
+*.json
+*.txt
+friend_release_*/
+*.part
+*.exe
+*.zip
