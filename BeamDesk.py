@@ -1,5 +1,6 @@
 from engine import *
 import session as net
+import quickplay
 import storage
 from history import History
 from preferences import Preferences
@@ -90,6 +91,8 @@ def path(v):
     return Path(v.get().strip().strip('"')).resolve()
 q=queue.Queue()
 busy=False
+startup_pending=True
+play_waiting=False
 def log(msg): q.put(str(msg))
 def poll():
     global busy
@@ -101,6 +104,7 @@ def poll():
         elif x is None:
             busy=False
             for b in buttons:b.configure(state='normal')
+            if quick_pending or play_waiting:play_btn.configure(state='disabled')
             pack_box.configure(state='readonly')
             addr.configure(state='normal')
             progress.stop()
@@ -114,6 +118,7 @@ def job(fn):
     save()
     busy=True
     for b in buttons:b.configure(state='disabled')
+    if startup_pending and not play_waiting:play_btn.configure(state='normal')
     pack_box.configure(state='disabled')
     addr.configure(state='disabled')
     progress.start(12)
@@ -140,6 +145,9 @@ sb=button(top,'Настройки',lambda:tab(settings))
 gb=button(top,'Подключиться',lambda:tab(guest))
 hb=button(top,'Мой сервер',lambda:tab(host))
 for b in (sb,gb,hb):b.pack_configure(side='right')
+play_btn=button(top,'▶  Играть',lambda:play(),True)
+play_btn.configure(font=('Segoe UI',11,'bold'))
+play_btn.pack_configure(padx=(15,5))
 for t,v in [('Сервер',server),('BeamNG.drive',game),('Профиль BeamNG',profile),('BeamMP Launcher',launcher)]:
     pathrow(settings,t,v)
 r=row(settings)
@@ -182,7 +190,7 @@ card(tiles,'maps','Карта');card(tiles,'repo','Моды сервера')
 r=row(host)
 button(r,'Сохранить и запустить',lambda:commit(True),True)
 button(r,'Сохранить',lambda:commit(False))
-button(r,'Зайти к себе',lambda:mine())
+button(r,'Зайти к себе',lambda:play())
 button(r,'Собрать ZIP сервера',lambda:pack())
 label(host,'Для Telegram — до 1999 МБ на часть. Для импорта перетащите ZIP в окно.').pack(anchor='w')
 host_info=label(host,'');host_info.pack(anchor='w',pady=8)
@@ -421,6 +429,58 @@ def commit(start=False):
             root.after(350,scan)
         q.put(lambda:root.after(120,after))
     job(work)
+quick_pending=False
+
+def play():
+    global quick_pending,play_waiting
+    if startup_pending:
+        play_waiting=True;play_btn.configure(state='disabled');log('Играть • дождусь загрузки каталога и запущу сохранённый сервер.');return
+    if busy or quick_pending:return
+    s,l,u=path(server),path(launcher),path(profile)
+    if not (s/'ServerConfig.toml').is_file():raise ValueError('Укажите папку собственного BeamMP Server в настройках.')
+    if catalogue.get('u')!=u or catalogue.get('s')!=s:
+        raise ValueError('Обновите каталог после изменения папок в настройках.')
+    # The applied preset is already persisted in ServerConfig.toml, Resources and
+    # vehicle.json. Never apply an unsaved draft or mutate the server on Play.
+    _,settings,folder=config(s)
+    port=int(settings.get('Port',30814))
+    a='127.0.0.1:'+str(port);net.endpoint(a)
+    item=choices.restore(catalogue,u)
+    target=cache(l);mp=u/'mods/multiplayer'
+    address.set(a)
+    if choices.read_draft(s):log('Использую последний сохранённый сервер, а не черновик.')
+    quick_pending=True
+    def work():
+        try:
+            moddata={}
+            def prepare():
+                moddata.update(net.manifest(folder))
+                if item and item.needs-{n.lower() for n in moddata}:raise ValueError('Сохранённая машина требует мод, которого нет на сервере.')
+                sources=[folder,u/'mods',u/'mods/repo']
+                rows=list(net.inspect_mods(moddata,target,sources))
+                sizes={n:(folder/n).stat().st_size for n in moddata}
+                storage.budget(rows,moddata,sizes,target,mp,log)
+                net.prepare(moddata,target,sources,log)
+            log('Играть • запускаю BeamMP и проверяю сохранённый сервер.')
+            since=time.time()
+            proc,(req,r)=quickplay.launch_host(s,port,lambda:net.boot_client(u,l),prepare,
+                lambda:net.request(u,l,a,item,log,True,started=True,quick=True),log,
+                running=running,probe_factory=quickplay.ReadyLog)
+            threading.Thread(target=watch_storage,args=(req,r,l,target,mp,moddata,since),daemon=True).start()
+            q.put(lambda:announce(s,proc))
+            q.put(lambda:monitor(req,r))
+        except Exception:
+            q.put(end_play)
+            raise
+    try:job(work)
+    except Exception:
+        end_play();raise
+
+def end_play():
+    global quick_pending
+    quick_pending=False
+    play_btn.configure(state='normal')
+
 def mine():
     _,data,_=config(path(server))
     address.set('127.0.0.1:'+str(data.get('Port',30814)));tab(guest)
@@ -467,6 +527,7 @@ def ask_ui(callback):
     return result[0] if result else None
 
 def check(join=False):
+    if join and quick_pending:return
     a=address.get();net.endpoint(a)
     s=path(server) if server.get().strip() else None
     l,u=path(launcher),path(profile)
@@ -557,8 +618,8 @@ def watch_storage(folder,r,launcher,target,mp,data,since):
             result=json.loads((folder/'status.json').read_text('utf-8-sig'))
             if result['id']!=r['id']:continue
             state=result['status']
-            if state in ('busy','failed','guestFailed'):return
-            if state not in ('connecting','joined','spawn'):continue
+            if state in ('busy','failed','guestFailed','spawnFailed'):return
+            if state not in ('connecting','joined','spawning','spawned'):continue
             stamp=(launcher/'Launcher.log').stat().st_mtime_ns
             if stamp==seen and state=='connecting':continue
             seen=stamp
@@ -566,7 +627,7 @@ def watch_storage(folder,r,launcher,target,mp,data,since):
             if status in ('space','copy'):
                 log(('Мало места' if status=='space' else 'Не удалось записать мод')+' • '+str(mp.resolve()))
                 return
-            if status=='done' or state in ('joined','spawn'):
+            if status=='done' or state in ('joined','spawning','spawned'):
                 storage.compact(target,mp,actual or data or {},log)
                 return
         except (ValueError,OSError,KeyError):continue
@@ -574,15 +635,21 @@ def watch_storage(folder,r,launcher,target,mp,data,since):
 def monitor(folder,r,last=''):
     try:
         active=json.loads((folder/'request.json').read_text('utf8'))
-        if active['id']!=r['id']:return
+        if active['id']!=r['id']:
+            if r.get('quick'):end_play()
+            return
         status=json.loads((folder/'status.json').read_text('utf-8-sig'))
         if status['id']==r['id'] and last!=status['status']:
             last=status['status']
-            log(dict(launcher='Ожидаю лаунчер',login='Вхожу в BeamMP как гость…',guestFailed='BeamMP не подтвердил гостевой вход. Проверьте соединение и повторите попытку.',connecting='Запрос передан BeamMP. Проверьте окно игры.',joined='Вы на сервере',spawn='Запрошено появление машины',busy='Сначала выйдите из текущей сессии BeamMP',failed='BeamMP не выполнил запрос').get(last,last))
-            if last in ('busy','guestFailed','failed','joined','spawn'):return
+            log(dict(launcher='Ожидаю лаунчер',login='Вхожу в BeamMP как гость…',guestFailed='BeamMP не подтвердил гостевой вход. Проверьте соединение и повторите попытку.',connecting='Запрос передан BeamMP. Проверьте окно игры.',joined='Вы на сервере',spawning='На сервере. Ожидаю появления машины…',spawned='На сервере • машина появилась',spawnFailed='Вы на сервере, но появление машины не подтверждено. Проверьте конфигурацию машины.',busy='Сначала выйдите из текущей сессии BeamMP',failed='BeamMP не выполнил запрос').get(last,last))
+            if last in ('busy','guestFailed','failed','joined','spawned','spawnFailed'):
+                if r.get('quick'):end_play()
+                return
     except (ValueError,OSError,KeyError):pass
     if time.time()<r['expires']:root.after(1200,lambda:monitor(folder,r,last))
-    else:log('Нет подтверждения от игры. Проверьте окно BeamMP.')
+    else:
+        if r.get('quick'):end_play()
+        log('Нет подтверждения от игры. Проверьте окно BeamMP.')
 def connect():check(True)
 def pack():
     if not server.get().strip(): raise ValueError('Укажите папку сервера BeamMP в настройках.')
@@ -664,7 +731,19 @@ journal.pack(fill='x',padx=24,pady=(0,10))
 tab(host if server.get() and (Path(server.get())/'ServerConfig.toml').is_file() else guest)
 poll()
 if sys.argv[1:]!=['--check']:windows.install(root,handle_drop)
-root.after(180,scan)
+def initial_scan():
+    if busy:root.after(100,initial_scan);return
+    scan()
+    def finish():
+        global startup_pending,play_waiting
+        if busy:root.after(100,finish);return
+        startup_pending=False
+        if play_waiting:
+            play_waiting=False;play_btn.configure(state='normal')
+            try:play()
+            except Exception as exc:log('Не удалось запустить • '+str(exc))
+    root.after(100,finish)
+root.after(180,initial_scan)
 def close():
     if busy:mb.showinfo('Krutoi BeamDesk','Дождитесь окончания операции.')
     else:ad_stop.set();save();root.destroy()

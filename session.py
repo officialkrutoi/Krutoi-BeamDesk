@@ -137,6 +137,7 @@ BRIDGE="""-- Krutoi BeamDesk
 local M = {}
 local path = '/settings/krutoiBeamDesk/'
 local current, timer, wait, last = nil, 0, nil, nil
+local verifying, spawnAge = nil, 0
 local authId, authStarted, attempts, nextTry = nil, 0, 0, 0
 local function report(id, status)
   if last == id..status then return end
@@ -152,6 +153,17 @@ function M.onWorldReadyState(state)
 end
 function M.onUpdate(dt)
   timer=timer+dt
+  if verifying then
+    spawnAge=spawnAge+dt
+    local v=be:getPlayerVehicle(0)
+    if not MPCoreNetwork or not MPCoreNetwork.isMPSession() then
+      report(verifying.id,'spawnFailed'); verifying=nil
+    elseif v and (not verifying.model or verifying.model=='' or v:getJBeamFilename()==verifying.model) then
+      report(verifying.id,'spawned'); verifying=nil
+    elseif spawnAge>=40 then
+      report(verifying.id,'spawnFailed'); verifying=nil
+    end
+  end
   if wait and current then
     wait=wait-dt
     if wait <= 0 then
@@ -159,12 +171,20 @@ function M.onUpdate(dt)
       if MPCoreNetwork and MPCoreNetwork.isMPSession() and matches() then
         local r=current
         current=nil
-        report(r.id,'joined')
-        if r.model and r.model ~= '' and not be:getPlayerVehicle(0) then
+        local v=be:getPlayerVehicle(0)
+        if v and (not r.quick or r.model=='' or v:getJBeamFilename()==r.model) then
+          report(r.id,'spawned')
+        elseif r.quick or (r.model and r.model~='' and not v) then
           local opts={}
-          if r.pc and r.pc ~= '' then opts.config=r.pc end
-          local ok,result=pcall(core_vehicles.spawnNewVehicle,r.model,opts)
-          report(r.id,(ok and result~=false) and 'spawn' or 'failed')
+          if r.pc and r.pc~='' then opts.config=r.pc end
+          local model=r.model and r.model~='' and r.model or 'pickup'
+          local fn=v and core_vehicles.replaceVehicle or core_vehicles.spawnNewVehicle
+          local ok,result=pcall(fn,model,opts)
+          if ok and result~=false then
+            report(r.id,'spawning');verifying=r;spawnAge=0
+          else report(r.id,'spawnFailed') end
+        else
+          report(r.id,'joined')
         end
       end
     end
@@ -178,8 +198,15 @@ function M.onUpdate(dt)
   local prev=jsonReadFile(path..'status.json')
   if prev and prev.id==r.id and prev.status~='login' and prev.status~='launcher' then return end
   local mp=MPCoreNetwork
-  if not mp or not mp.isLauncherConnected() then report(r.id,'launcher') return end
-  if mp.isMPSession() or mp.isGoingMPSession() then report(r.id,'busy') return end
+  if not mp or type(mp.isLauncherConnected)~='function' or type(mp.isLoggedIn)~='function' or type(mp.connectToServer)~='function' or not mp.isLauncherConnected() then report(r.id,'launcher') return end
+  if mp.isMPSession() or mp.isGoingMPSession() then
+    if r.quick and mp.isMPSession() then
+      current=r
+      if matches() then wait=2;report(r.id,'connecting');return end
+      current=nil
+    end
+    report(r.id,'busy');return
+  end
   if not mp.isLoggedIn() then
     local now=os.time()
     if authId~=r.id then
@@ -219,19 +246,40 @@ def install(user):
         changed=True
     return changed
 
-def request(user,launcher,address,item,log,own=False):
-    host,port=endpoint(address)
+def launcher_command(exe):
+    # BeamMP v2.8.1 forwards argv after --; this documented BeamNG argument
+    # skips the welcome dialog without forcing a graphics renderer.
+    return [str(exe),'--','-dont-grab-window-focus']
+
+def client_ready_to_launch(user,launcher):
     exe=launcher/'BeamMP-Launcher.exe'
     if not exe.is_file():raise ValueError('Проверьте папку BeamMP Launcher')
     active=running('BeamMP-Launcher.exe')
-    changed=install(user)
-    if running('BeamNG.drive.x64.exe') and (changed or not active):raise ValueError('Закройте игру и нажмите «Подключиться» снова для загрузки расширения.')
+    if active and active!=launcher:raise ValueError('BeamMP Launcher уже работает из другой папки.')
+    if running('BeamNG.drive.x64.exe') and (not active or any(not p.is_file() or p.read_text('utf8')!=body for p,body in bridge_paths(user))):
+        raise ValueError('Закройте игру один раз и повторите запуск, чтобы загрузить обновлённое расширение.')
+    install(user)
+    return exe,active
+
+def boot_client(user,launcher):
+    exe,active=client_ready_to_launch(user,launcher)
+    folder=user/'settings/krutoiBeamDesk'
+    req=folder/'request.json'
+    if req.exists():
+        # A previous pending command must not run while the host is starting.
+        req.unlink()
+    if not active:
+        subprocess.Popen(launcher_command(exe),cwd=launcher,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
+
+def request(user,launcher,address,item,log,own=False,*,started=False,quick=False):
+    host,port=endpoint(address)
+    if not started:exe,active=client_ready_to_launch(user,launcher)
     folder=user/'settings/krutoiBeamDesk'
     folder.mkdir(exist_ok=True)
-    data=dict(id=uuid.uuid4().hex,host=host,port=port,ownServer=bool(own and host=="127.0.0.1"),model=item.model.key if item else '',pc=item.key if item else '',expires=int(time.time())+300)
+    data=dict(id=uuid.uuid4().hex,host=host,port=port,ownServer=bool(own and host=="127.0.0.1"),model=item.model.key if item else '',pc=item.key if item else '',quick=quick,expires=int(time.time())+600)
     with stage(folder/'request.json',True) as tmp:tmp.write_text(json.dumps(data,ensure_ascii=False),'utf8')
-    if not active:
-        try:subprocess.Popen([str(exe)],cwd=launcher,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
+    if not started and not active:
+        try:subprocess.Popen(launcher_command(exe),cwd=launcher,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
         except Exception:
             (folder/'request.json').unlink(missing_ok=True)
             raise
