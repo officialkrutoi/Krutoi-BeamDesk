@@ -1,4 +1,13 @@
 from engine import *
+import sys
+import hostswitch
+import plainmods
+if __name__=='__main__' and sys.argv[1:2]==['--stop-owned-server']:
+    try:
+        if len(sys.argv)!=5:sys.exit(2)
+        hostswitch.stop_console(int(sys.argv[2]),Path(sys.argv[3]).resolve(),int(sys.argv[4]))
+    except Exception:sys.exit(2)
+    sys.exit(0)
 import session as net
 import quickplay
 import storage
@@ -6,7 +15,7 @@ from history import History
 from preferences import Preferences
 choices=Preferences()
 from browser import Browser
-from gallery import USER,library,changes,Item,thumbnail
+from gallery import USER,library,changes,plan_changes,Item,thumbnail
 from PIL import ImageTk
 import tkinter as tk
 from tkinter import ttk, filedialog as fd, messagebox as mb
@@ -105,6 +114,7 @@ def poll():
             busy=False
             for b in buttons:b.configure(state='normal')
             if quick_pending or play_waiting:play_btn.configure(state='disabled')
+            if quick_pending:switch_btn.configure(state='disabled')
             pack_box.configure(state='readonly')
             addr.configure(state='normal')
             progress.stop()
@@ -188,11 +198,11 @@ def card(p,k,t):
     cards[k]=b
 card(tiles,'maps','Карта');card(tiles,'repo','Моды сервера')
 r=row(host)
-button(r,'Сохранить и запустить',lambda:commit(True),True)
+switch_btn=button(r,'Применить и переподключиться',lambda:switch_map(),True)
 button(r,'Сохранить',lambda:commit(False))
 button(r,'Зайти к себе',lambda:play())
 button(r,'Собрать ZIP сервера',lambda:pack())
-label(host,'Для Telegram — до 1999 МБ на часть. Для импорта перетащите ZIP в окно.').pack(anchor='w')
+label(host,'Перетащите сюда ZIP карт и машин. «Играть» применит текущий выбор.').pack(anchor='w')
 host_info=label(host,'');host_info.pack(anchor='w',pady=8)
 r=row(guest)
 label(r,'Модпак',white,11).pack(side='left')
@@ -398,6 +408,7 @@ def browse(mode):
     if mode=='repo':d['repo']=[i for i in d['repo'] if i.group!='С диска' or i.key in d['wanted']]
     view=Browser(root,d,mode,d['wanted'],pick,accept)
     view.rescan=scan
+    if mode=='repo':view.add_archives=lambda files:handle_drop(files,view)
     windows.attach(view,lambda files:handle_drop(files,view))
     return view
 def commit(start=False):
@@ -440,15 +451,17 @@ def play():
     if not (s/'ServerConfig.toml').is_file():raise ValueError('Укажите папку собственного BeamMP Server в настройках.')
     if catalogue.get('u')!=u or catalogue.get('s')!=s:
         raise ValueError('Обновите каталог после изменения папок в настройках.')
-    # The applied preset is already persisted in ServerConfig.toml, Resources and
-    # vehicle.json. Never apply an unsaved draft or mutate the server on Play.
     _,settings,folder=config(s)
+    level=catalogue.get('level')
+    wanted=catalogue.get('wanted')
+    if level and wanted is not None and plainmods.needs_apply(settings.get('Map'),level.key,wanted,catalogue['repo']):
+        log('Играть • применяю выбранную карту и моды, а не предыдущую сборку.')
+        return switch_map()
     port=int(settings.get('Port',30814))
     a='127.0.0.1:'+str(port);net.endpoint(a)
     item=choices.restore(catalogue,u)
     target=cache(l);mp=u/'mods/multiplayer'
     address.set(a)
-    if choices.read_draft(s):log('Использую последний сохранённый сервер, а не черновик.')
     quick_pending=True
     def work():
         try:
@@ -476,10 +489,82 @@ def play():
     except Exception:
         end_play();raise
 
+def switch_map():
+    global quick_pending
+    if busy or quick_pending:return
+    d=checked()
+    s,u,l,folder=d['s'],d['u'],path(launcher),d['folder']
+    level,wanted=d['level'],set(d['wanted'])
+    f,settings,actual=config(s)
+    if actual.resolve()!=folder.resolve():raise ValueError('Папка модов изменилась. Обновите каталог.')
+    if folder.resolve().is_relative_to((u/'mods').resolve()):raise ValueError('Папка сервера совпадает с локальной сборкой.')
+    port=int(settings.get('Port',30814));a=f'127.0.0.1:{port}';net.endpoint(a)
+    params=(level.key,int(players.get()),int(cars.get()))
+    target=cache(l);mp=u/'mods/multiplayer'
+    saved=None
+    try:saved=choices.restore(d,u)
+    except LookupError as exc:log(exc)
+    if saved and saved.needs-wanted:
+        log('На новой карте нет мода выбранной машины. Запущу стандартную, сохранённый выбор не изменю.')
+    car=saved if saved and not saved.needs-wanted else None
+    diff=sum(i.active!=(i.key in wanted) for i in d['repo'])
+    if settings.get('Map')==level.key and not diff and params[1:]==(settings.get('MaxPlayers',8),settings.get('MaxCars',1)):
+        raise ValueError('Выберите другую карту или измените состав модов.')
+    if not mb.askyesno('Применить и переподключиться',
+            f'Загрузить карту «{level.name}» и применить изменения модов: {diff}?\n\nСвоя сессия сервера перезапустится. Подключённых игроков отключит, BeamNG закрываться не будет.',
+            parent=root):return
+    address.set(a);quick_pending=True
+    snapshot=(f.read_bytes(),{x.name.lower() for x in folder.glob('*.zip') if x.name.lower()!=CAR.lower()})
+    def validate():
+        if not level.enabled or level.needs-wanted:raise ValueError('Выбранная карта требует отключённый мод.')
+        available={i.key:i.source for i in d['repo'] if i.enabled and i.source and i.source.is_file()}
+        if wanted-available.keys():raise ValueError('Выбранные ZIP отсутствуют • '+', '.join(wanted-available.keys()))
+        if not level.source or not level.source.is_file():raise ValueError('Не найден архив выбранной карты.')
+        with zipfile.ZipFile(level.source) as z:
+            if level.key.lstrip('/') not in z.NameToInfo:raise ValueError('Выбранной карты нет в ZIP. Обновите каталог.')
+        if snapshot!=(f.read_bytes(),{x.name.lower() for x in folder.glob('*.zip') if x.name.lower()!=CAR.lower()}):
+            raise ValueError('Настройки или моды сервера поменялись. Обновите каталог.')
+        config_update(s,*params)
+        plan_changes(folder,d['repo'],wanted)
+    def work():
+        recovery_queued=False
+        def rejoin(proc,item):
+            nonlocal recovery_queued
+            data=net.manifest(folder)
+            folders=[folder,u/'mods',u/'mods/repo']
+            if item and item.needs-{n.lower() for n in data}:item=None
+            rows=list(net.inspect_mods(data,target,folders))
+            sizes={n:(folder/n).stat().st_size for n in data}
+            storage.budget(rows,data,sizes,target,mp,log)
+            net.prepare(data,target,folders,log)
+            when=time.time()
+            req,r=net.request(u,l,a,item,log,True,quick=True)
+            threading.Thread(target=watch_storage,args=(req,r,l,target,mp,data,when),daemon=True).start()
+            q.put(lambda:announce(s,proc))
+            q.put(lambda:monitor(req,r))
+            recovery_queued=True
+        try:
+            proc=hostswitch.switch(s,port,f,folder,validate=validate,
+                preflight=lambda:net.prepare_switch(u,l,port,log),
+                update_mods=lambda:changes(folder,d['repo'],wanted,log),
+                apply=lambda:apply(s,params[0],'',params[1],params[2]),
+                running=running,log=log,recover=lambda proc:rejoin(proc,saved))
+            choices.applied(s)
+            log('Новый сервер готов • '+level.name)
+            rejoin(proc,car)
+            q.put(lambda:root.after(300,scan))
+        except Exception:
+            if not recovery_queued:q.put(end_play)
+            raise
+    try:job(work)
+    except Exception:
+        end_play();raise
+
 def end_play():
     global quick_pending
     quick_pending=False
     play_btn.configure(state='normal')
+    switch_btn.configure(state='normal')
 
 def mine():
     _,data,_=config(path(server))
@@ -664,28 +749,64 @@ def after_job(callback):
 def handle_drop(files,view=None):
     if not files:return
     if busy:
-        after_job(lambda:handle_drop(files,view))
-        return
+        after_job(lambda:handle_drop(files,view));return
     if view and not view.winfo_exists():view=None
     if not view and isinstance(root.grab_current(),Browser):view=root.grab_current()
     if root.grab_current() not in (None,view):
         log('Закройте диалог и перетащите ZIP ещё раз.');return
     if any(Path(f).suffix.lower()!='.zip' or not Path(f).is_file() for f in files):
         mb.showwarning(TITLE,'Выберите только ZIP-файлы.',parent=view or root);return
+    try:kind=plainmods.route(files)
+    except (OSError,ValueError) as exc:mb.showwarning(TITLE,str(exc),parent=view or root);return
+    if kind=='mod' and (host.winfo_manager()=='pack' or (view and view.kind=='repo')):
+        try:install_server_mods(files,view)
+        except (OSError,ValueError) as exc:mb.showwarning(TITLE,str(exc),parent=view or root)
+        return
     if view:
-        if view.kind=='repo' and not any(PART.fullmatch(Path(f).name) for f in files):
-            try:
-                with ExitStack() as stack:
-                    loose=all(MAN not in stack.enter_context(zipfile.ZipFile(f)).namelist() for f in files)
-                if loose:
-                    view.import_selection(files)
-                    return
-            except (zipfile.BadZipFile,OSError,ValueError) as exc:
-                mb.showwarning(TITLE,str(exc),parent=view);return
         view.back_or_close()
         if view.winfo_exists():return
     import_pack(files=files)
 
+def install_server_mods(files,view=None):
+    """Add archives to the selected host draft; never restart the playing server here."""
+    if quick_pending:
+        log('Дождитесь переподключения, затем перетащите ZIP ещё раз.');return
+    d=checked()
+    s,u,g,folder=d['s'],d['u'],d['g'],d['folder']
+    parked=folder.parent/'BeamDesk-disabled'
+    if folder.resolve().is_relative_to((u/'mods').resolve()) or parked.resolve().is_relative_to((u/'mods').resolve()):
+        raise ValueError('Папка сервера совпадает с локальной сборкой.')
+    # The repo window saves every toggle. Take its most recent in-memory choice
+    # before closing it. Reopen the same catalog after the worker finishes.
+    wanted=set(view.wanted if view and view.kind=='repo' else d['wanted'])
+    level=d['level']
+    extra=[i.source for i in d['repo'] if i.group=='С диска' and i.source and i.key in wanted]
+    kinds=view.kind if view else ''
+    if view:view.finish()
+    def work():
+        try:
+            existing=[i.source for i in d['repo'] if i.source]
+            for p in (parked,folder,u/'mods',u/'mods/repo'):
+                existing.extend(mods(p) if p.is_dir() else ())
+            known=plainmods.catalog_names(existing)
+            def persist(added):
+                fresh=library(g,folder,u,log,extra)
+                fresh.update(s=s,g=g,u=u,folder=folder)
+                missing=added-{i.key for i in fresh['repo'] if i.enabled}
+                if missing:raise ValueError('Не удалось добавить ZIP в каталог: '+', '.join(sorted(missing)))
+                selected=next((m for m in fresh['maps'] if m.key.lower()==level.key.lower()),level)
+                choices.draft(fresh,wanted|added,selected)
+                fresh.update(level=selected,wanted=wanted|added)
+                return fresh,len(added)
+            fresh,count=plainmods.stage_mods(files,parked,known,persist)
+            def show():
+                catalogue.update(fresh);update_cards()
+                host_info.config(text=f'ZIP в сборке: {count} • «Играть» применит выбор.')
+                log(f'Добавлено в сборку: {count} ZIP. Игра и сервер не перезапускались.')
+            q.put(show)
+        finally:
+            if kinds:q.put(lambda:root.after(200,lambda:after_job(lambda:browse(kinds))))
+    job(work)
 def import_pack(choose_new=False,files=None,extend=False):
     if busy:return
     if choose_new:

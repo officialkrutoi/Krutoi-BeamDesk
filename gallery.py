@@ -144,10 +144,8 @@ def library(game,folder,user,log,extra=(),client=None):
         v.configs.append(c)
     return dict(maps=maps,cars=list(vehicles.values()),repo=repo,mine=[c for _,c in configs if c.personal])
 
-def changes(folder,repo,wanted,log):
-    stopped()
+def plan_changes(folder,repo,wanted):
     parked=folder.parent/'BeamDesk-disabled'
-    parked.mkdir(exist_ok=True)
     ops=[]
     for item in repo:
         if item.active==(item.key in wanted):continue
@@ -158,6 +156,13 @@ def changes(folder,repo,wanted,log):
         ops.append((src,dst))
     from storage import space
     space((folder,sum(src.stat().st_size for src,dst in ops if src.parent not in (folder,parked))))
+    return ops
+
+def changes(folder,repo,wanted,log):
+    stopped()
+    ops=plan_changes(folder,repo,wanted)
+    parked=folder.parent/'BeamDesk-disabled'
+    parked.mkdir(exist_ok=True)
     done=[]
     try:
         for src,dst in ops:

@@ -138,15 +138,34 @@ local M = {}
 local path = '/settings/krutoiBeamDesk/'
 local current, timer, wait, last = nil, 0, nil, nil
 local verifying, spawnAge = nil, 0
+local leaving=nil
 local authId, authStarted, attempts, nextTry = nil, 0, 0, 0
 local function report(id, status)
   if last == id..status then return end
   last = id..status
   jsonWriteFile(path..'status.json',{id=id,status=status})
 end
-local function matches()
+local function matches(r)
   local s = MPCoreNetwork.getCurrentServer()
-  return s and current and s.ip == current.host and tonumber(s.port) == current.port
+  r=r or current
+  if not s or not r then return false end
+  local h=tostring(s.ip):lower()
+  return tonumber(s.port)==r.port and (h==r.host or (r.ownServer and (h=='localhost' or h=='::ffff:127.0.0.1')))
+end
+local function handleSwitch(mp,r)
+  if mp.isMPSession() or mp.isGoingMPSession() then
+    if not matches(r) or not mp.isMPSession() or mp.isGoingMPSession() then
+      report(r.id,'otherSession');return
+    end
+    if not leaving then
+      if type(mp.leaveServer)~='function' or not pcall(mp.leaveServer,false) then report(r.id,'leaveFailed');return end
+      leaving=r.id
+    end
+    return
+  end
+  local sent=leaving==r.id
+  leaving=nil;current=nil;wait=nil;verifying=nil
+  report(r.id,sent and 'switchLeft' or 'switchIdle')
 end
 function M.onWorldReadyState(state)
   if state == 2 and current and MPCoreNetwork and matches() then wait=2 end
@@ -199,6 +218,7 @@ function M.onUpdate(dt)
   if prev and prev.id==r.id and prev.status~='login' and prev.status~='launcher' then return end
   local mp=MPCoreNetwork
   if not mp or type(mp.isLauncherConnected)~='function' or type(mp.isLoggedIn)~='function' or type(mp.connectToServer)~='function' or not mp.isLauncherConnected() then report(r.id,'launcher') return end
+  if r.kind=='prepareSwitch' then handleSwitch(mp,r);return end
   if mp.isMPSession() or mp.isGoingMPSession() then
     if r.quick and mp.isMPSession() then
       current=r
@@ -270,6 +290,38 @@ def boot_client(user,launcher):
         req.unlink()
     if not active:
         subprocess.Popen(launcher_command(exe),cwd=launcher,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
+
+def prepare_switch(user,launcher,port,log,timeout=22):
+    exe,active=client_ready_to_launch(user,launcher)
+    if not running('BeamNG.drive.x64.exe'):
+        if active:
+            raise ValueError('BeamMP Launcher уже запускает игру. Дождитесь загрузки и повторите.')
+        # When game is closed it will start normally once we know the new map is ready.
+        return False
+    folder=user/'settings/krutoiBeamDesk';folder.mkdir(exist_ok=True)
+    req=folder/'request.json';tag=uuid.uuid4().hex
+    payload=dict(id=tag,host='127.0.0.1',port=port,ownServer=True,kind='prepareSwitch',expires=int(time.time())+timeout+1)
+    with stage(req,True) as tmp:tmp.write_text(json.dumps(payload),'utf8')
+    try:
+        log('Проверяю текущую игровую сессию…')
+        limit=time.monotonic()+timeout
+        while time.monotonic()<limit:
+            try:result=json.loads((folder/'status.json').read_text('utf-8-sig'))
+            except (OSError,ValueError):result={}
+            if result.get('id')==tag:
+                status=result.get('status')
+                if status=='switchLeft':
+                    log('Игра вышла со своего сервера, окно игры остаётся открытым.')
+                    return True
+                if status=='switchIdle':return False
+                if status=='otherSession':raise ValueError('Игра в другой или ещё загружающейся сессии. Сервер не остановлен.')
+                if status=='leaveFailed':raise ValueError('BeamMP не подтвердил выход. Сервер не остановлен.')
+            time.sleep(.25)
+        raise ValueError('Запущенная игра не ответила на смену карты. Убедитесь, что после обновления BeamNG перезапущена один раз.')
+    finally:
+        try:
+            if json.loads(req.read_text('utf8')).get('id')==tag:req.unlink()
+        except (OSError,ValueError):pass
 
 def request(user,launcher,address,item,log,own=False,*,started=False,quick=False):
     host,port=endpoint(address)

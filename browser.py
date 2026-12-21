@@ -168,49 +168,9 @@ class Browser(tk.Toplevel):
         elif self.pick(item):
             self.hist.mark(self.kind,item)
             self.finish()
-    def import_selection(self,files):
-        from engine import validate
-        known={i.key:i for i in self.data['repo']}
-        added={}
-        for path in files:
-            p=Path(path).resolve()
-            key=validate(p.name).lower()
-            if key in (CAR.lower(),'beammp.zip') or not zipfile.is_zipfile(p):
-                raise ValueError('Недоступный мод • '+p.name)
-            item=known.get(key) or added.get(key)
-            if item and (not item.source or not item.source.samefile(p)):
-                raise ValueError('Имя уже занято в каталоге сервера • '+p.name)
-            if not item:
-                item=Item(p.stem,key,'С диска',source=p,note='Только сервер')
-                with zipfile.ZipFile(p) as archive:
-                    item.is_map=any(n.lower().startswith('levels/') and n.lower().endswith('/info.json') for n in archive.namelist())
-            added[key]=item
-        if not added:return
-        n=1
-        while f'Модпак {n}' in self.packs:n+=1
-        name=simpledialog.askstring('Импорт модов сервера',f'Новый модпак из {len(added)} ZIP заменит текущий выбор. Название',initialvalue=f'Модпак {n}',parent=self)
-        if not name or not name.strip():return
-        name=name.strip()
-        if any(k.casefold()==name.casefold() for k in self.packs):raise ValueError('Название занято')
-        self.store.save_pack(name,added.values(),set(added),self.data.get('level'))
-        self.data['repo'].extend(i for k,i in added.items() if k not in known)
-        self.wanted=set(added)
-        self.refresh_packs(name)
-        self.pack_level=self.packs[name].get('level') or ''
-        self.autosave()
-        self.query.set('')
-
     def external(self):
-        for path in fd.askopenfilenames(parent=self,filetypes=[('Моды','*.zip')]):
-            p=Path(path); key=p.name.lower()
-            if key in (CAR.lower(),'beammp.zip') or any(i.key==key for i in self.data['repo']) or not zipfile.is_zipfile(p):
-                mb.showwarning('Пропущено','Имя занято или некорректный архив • '+p.name,parent=self)
-                continue
-            item=Item(p.stem,key,'С диска',source=p,note='Только сервер')
-            self.data['repo'].append(item);self.wanted.add(key)
-            self.autosave()
-        self.show_pack_name()
-        self.query.set('')
+        files=fd.askopenfilenames(parent=self,filetypes=[('Моды','*.zip')])
+        if files:self.add_archives(files)
     def refresh_packs(self,name=None):
         self.packs=self.store.packs()
         self.pack_box['values']=sorted(self.packs,key=str.casefold)

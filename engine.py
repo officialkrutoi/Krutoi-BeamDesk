@@ -257,8 +257,7 @@ return M
 def stopped():
     if running('BeamMP-Server.exe'): raise ValueError('Сначала остановите сервер командой exit в его консоли.')
 
-def apply(s,level,car,players,cars,pc="",personal=None):
-    stopped()
+def config_update(s,level,players,cars):
     f,data,folder=config(s)
     if not 1<=players<=255 or not 1<=cars<=255: raise ValueError('Допустимые значения от 1 до 255')
     raw=f.read_bytes()
@@ -277,6 +276,11 @@ def apply(s,level,car,players,cars,pc="",personal=None):
     if mod.exists():
         with zipfile.ZipFile(mod) as z:
             if z.comment!=b'BeamDesk': raise ValueError('Имя '+CAR+' занято')
+    return f,raw,txt,mod
+
+def apply(s,level,car,players,cars,pc="",personal=None):
+    stopped()
+    f,raw,txt,mod=config_update(s,level,players,cars)
     if car and not re.fullmatch(r'[\w .-]+',car): raise ValueError('Недопустимый ID машины')
     if car in ('.','..'):raise ValueError('Недопустимый ID')
     if pc and (not pc.lower().startswith('/vehicles/'+car.lower()+'/') or not pc.lower().endswith('.pc') or '..' in pc.split('/')):
